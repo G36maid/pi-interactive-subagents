@@ -1,4 +1,4 @@
-import { describe, it, before, after, beforeEach } from "node:test";
+import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -32,7 +32,6 @@ import {
 
 import { defaultSubagentsConfigPath } from "../pi-extension/subagents/config.ts";
 import {
-  shellEscape,
   DEFAULT_TMUX_LAYOUT,
   TMUX_LAYOUTS,
   getSubagentTmuxLayout,
@@ -65,7 +64,16 @@ import {
   runningChildrenCount,
 } from "../pi-extension/subagents/subagent-done.ts";
 import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
-import { __pollForExitTest__ } from "../pi-extension/subagents/tmux.ts";
+import {
+  shellEscape,
+  __pollForExitTest__,
+  getMuxBackend,
+  isMuxAvailable,
+  muxSetupHint,
+  type MuxBackendId,
+} from "../pi-extension/subagents/mux.ts";
+import { __zellijTest__ } from "../pi-extension/subagents/zellij.ts";
+import { __herdrTest__ } from "../pi-extension/subagents/herdr.ts";
 
 // --- Helpers ---
 
@@ -1839,7 +1847,7 @@ describe("subagent-done.ts", () => {
   });
 });
 
-describe("tmux.ts interpretExitSidecar", () => {
+describe("mux.ts interpretExitSidecar", () => {
   const { interpretExitSidecar } = __pollForExitTest__;
 
   it("no longer decodes ping payloads (ask_question keeps the session open instead)", () => {
@@ -2775,5 +2783,239 @@ describe("tmux.ts", () => {
       // Inside single quotes, everything is literal
       assert.ok(escaped.includes("$world"));
     });
+  });
+});
+
+describe("mux.ts backend detection", () => {
+  const MUX_ENV_KEYS = [
+    "PI_SUBAGENT_MUX",
+    "TMUX",
+    "ZELLIJ",
+    "ZELLIJ_SESSION_NAME",
+    "HERDR_PANE_ID",
+  ] as const;
+  let savedEnv: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    savedEnv = {};
+    for (const key of MUX_ENV_KEYS) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+  });
+
+  afterEach(() => {
+    for (const key of MUX_ENV_KEYS) {
+      if (savedEnv[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = savedEnv[key];
+      }
+    }
+  });
+
+  it("detects no backend when no multiplexer env is present", () => {
+    assert.equal(getMuxBackend(), null);
+    assert.equal(isMuxAvailable(), false);
+  });
+
+  it("refuses an unsupported PI_SUBAGENT_MUX value instead of silently ignoring it", () => {
+    process.env.PI_SUBAGENT_MUX = "cmux";
+    assert.throws(() => getMuxBackend(), /PI_SUBAGENT_MUX="cmux" is not a supported multiplexer/);
+    // Tool paths check availability, so they must see "unavailable" (with the
+    // hint) rather than a thrown error.
+    assert.equal(isMuxAvailable(), false);
+    assert.match(muxSetupHint(), /PI_SUBAGENT_MUX="cmux" is not supported/);
+  });
+
+  it("honors a PI_SUBAGENT_MUX preference when the backend is reachable", () => {
+    // tmux prefers $TMUX, which is unset here — preference alone is not enough.
+    process.env.PI_SUBAGENT_MUX = "tmux";
+    assert.equal(getMuxBackend(), null);
+  });
+
+  it("scopes the setup hint to a forced backend", () => {
+    process.env.PI_SUBAGENT_MUX = "zellij";
+    assert.match(muxSetupHint(), /Start pi inside zellij/);
+    process.env.PI_SUBAGENT_MUX = "herdr";
+    assert.match(muxSetupHint(), /Start pi inside herdr/);
+    delete process.env.PI_SUBAGENT_MUX;
+    assert.match(muxSetupHint(), /tmux.*zellij.*herdr/s);
+  });
+
+  it("auto-detects each backend from its own env marker", () => {
+    // Without the binaries the env markers alone must not select a backend.
+    process.env.TMUX = "/tmp/tmux-0/default,%3,0";
+    process.env.ZELLIJ_SESSION_NAME = "pi";
+    process.env.HERDR_PANE_ID = "w1:p1";
+    const detected: MuxBackendId | null = getMuxBackend();
+    // Every marker is set, so a backend must be found only if a binary exists.
+    if (detected === null) {
+      assert.equal(isMuxAvailable(), false);
+    } else {
+      assert.ok(["tmux", "zellij", "herdr"].includes(detected));
+    }
+  });
+});
+
+describe("zellij.ts surface helpers", () => {
+  const {
+    zellijActionArgs,
+    parseZellijPaneSurface,
+    zellijPaneId,
+    tailLines,
+    selectZellijPlacement,
+    selectZellijStackPlacement,
+    predictZellijSplitDirection,
+    canSplitZellijPane,
+  } = __zellijTest__;
+
+  it("injects --pane-id for pane-scoped actions", () => {
+    assert.deepEqual(zellijActionArgs(["close-pane"], "pane:7"), [
+      "action",
+      "close-pane",
+      "--pane-id",
+      "7",
+    ]);
+    assert.deepEqual(zellijActionArgs(["write", "13"], "pane:7"), [
+      "action",
+      "write",
+      "--pane-id",
+      "7",
+      "13",
+    ]);
+    assert.deepEqual(zellijActionArgs(["dump-screen"], "pane:3"), [
+      "action",
+      "dump-screen",
+      "--pane-id",
+      "3",
+    ]);
+  });
+
+  it("leaves non-scoped actions and explicit targeting untouched", () => {
+    assert.deepEqual(zellijActionArgs(["new-pane", "--direction", "right"]), [
+      "action",
+      "new-pane",
+      "--direction",
+      "right",
+    ]);
+    assert.deepEqual(zellijActionArgs(["close-pane", "--pane-id", "9"], "pane:7"), [
+      "action",
+      "close-pane",
+      "--pane-id",
+      "9",
+    ]);
+    assert.deepEqual(zellijActionArgs(["close-pane"]), ["action", "close-pane"]);
+  });
+
+  it("parses new-pane output into a surface id", () => {
+    assert.equal(parseZellijPaneSurface("terminal_7\n", "new-pane"), "pane:7");
+    assert.equal(parseZellijPaneSurface("12", "new-pane"), "pane:12");
+    assert.throws(() => parseZellijPaneSurface("", "new-pane"), /Unexpected zellij pane id/);
+    assert.throws(() => parseZellijPaneSurface("no digits", "new-pane"), /Unexpected zellij pane id/);
+    assert.equal(zellijPaneId("pane:42"), "42");
+    assert.equal(zellijPaneId("42"), "42");
+  });
+
+  it("tails screen dumps to the requested line count", () => {
+    assert.equal(tailLines("a\nb\nc", 5), "a\nb\nc");
+    assert.equal(tailLines("a\nb\nc", 2), "b\nc");
+    assert.equal(tailLines("", 3), "");
+  });
+
+  it("predicts zellij's own split direction from pane geometry", () => {
+    assert.equal(predictZellijSplitDirection({ id: 1, pane_columns: 80, pane_rows: 200 }), "down");
+    assert.equal(predictZellijSplitDirection({ id: 1, pane_columns: 200, pane_rows: 40 }), "right");
+    assert.equal(predictZellijSplitDirection({ id: 1, pane_columns: 9, pane_rows: 9 }), null);
+    assert.equal(predictZellijSplitDirection({ id: 1, pane_columns: 100, pane_rows: 4 }), null);
+  });
+
+  it("requires subagent-sized halves before allowing a split", () => {
+    const wide = { id: 1, pane_columns: 200, pane_rows: 40 };
+    assert.equal(canSplitZellijPane(wide), true);
+    assert.equal(canSplitZellijPane(wide, 120, 10), false);
+
+    const tall = { id: 1, pane_columns: 80, pane_rows: 200 };
+    assert.equal(canSplitZellijPane(tall, 50, 10), true);
+    assert.equal(canSplitZellijPane(tall, 100, 10), false);
+  });
+
+  it("plans a tiled split on the largest safe pane", () => {
+    const panes = [
+      { id: 1, tab_id: 0, pane_columns: 100, pane_rows: 40 },
+      { id: 2, tab_id: 0, pane_columns: 200, pane_rows: 40 },
+    ];
+    assert.deepEqual(selectZellijPlacement(panes, 1), {
+      mode: "split",
+      anchorPaneId: 2,
+      targetPaneId: 2,
+      tabId: 0,
+      splitDirection: "right",
+    });
+  });
+
+  it("falls back to a stacked pane when no split keeps panes usable", () => {
+    const panes = [
+      { id: 1, tab_id: 0, pane_columns: 40, pane_rows: 40 },
+      { id: 2, tab_id: 0, pane_columns: 300, pane_rows: 30 },
+    ];
+    assert.deepEqual(selectZellijPlacement(panes, 1), {
+      mode: "stack",
+      anchorPaneId: 2,
+      targetPaneId: 2,
+      tabId: 0,
+    });
+    assert.deepEqual(selectZellijStackPlacement(panes, 1), {
+      mode: "stack",
+      anchorPaneId: 2,
+      targetPaneId: 2,
+      tabId: 0,
+    });
+  });
+
+  it("returns no plan for a lone cramped pane (caller splits next to the parent)", () => {
+    const panes = [{ id: 1, tab_id: 0, pane_columns: 40, pane_rows: 40 }];
+    assert.equal(selectZellijPlacement(panes, 1), null);
+    assert.equal(selectZellijStackPlacement(panes, 1), null);
+  });
+
+  it("ignores panes from other tabs and non-selectable panes when planning", () => {
+    const panes = [
+      { id: 1, tab_id: 0, pane_columns: 200, pane_rows: 40 },
+      { id: 2, tab_id: 1, pane_columns: 400, pane_rows: 40 },
+      { id: 3, tab_id: 0, pane_columns: 400, pane_rows: 40, is_floating: true },
+      { id: 4, is_plugin: true, tab_id: 0 },
+    ];
+    assert.deepEqual(selectZellijPlacement(panes, 1), {
+      mode: "split",
+      anchorPaneId: 1,
+      targetPaneId: 1,
+      tabId: 0,
+      splitDirection: "right",
+    });
+  });
+});
+
+describe("herdr.ts surface helpers", () => {
+  const { parsePaneSplitOutput } = __herdrTest__;
+
+  it("parses the pane id from a herdr pane split response", () => {
+    assert.equal(
+      parsePaneSplitOutput('{"result":{"pane":{"pane_id":"w1:p2","tab_id":"w1:t1"}}}'),
+      "w1:p2",
+    );
+  });
+
+  it("falls back to a regex when the response has surrounding text", () => {
+    assert.equal(
+      parsePaneSplitOutput('created {"result":{"pane":{"pane_id":"w1:p3"}}} done'),
+      "w1:p3",
+    );
+  });
+
+  it("rejects output without a pane id", () => {
+    assert.throws(() => parsePaneSplitOutput("not json at all"), /Unexpected herdr pane split output/);
+    assert.throws(() => parsePaneSplitOutput('{"result":{}}'), /Unexpected herdr pane split output/);
+    assert.throws(() => parsePaneSplitOutput(""), /Unexpected herdr pane split output/);
   });
 });

@@ -17,6 +17,7 @@ import { homedir } from "node:os";
 import {
   isMuxAvailable,
   muxSetupHint,
+  activeMuxName,
   createSurface,
   sendCommand,
   sendLongCommand,
@@ -24,9 +25,8 @@ import {
   closeSurface,
   shellEscape,
   readScreen,
-  loadTmuxConfig,
-  setSubagentTmuxLayout,
-} from "./tmux.ts";
+  configureMuxFromConfig,
+} from "./mux.ts";
 
 import {
   countSessionEntryLines,
@@ -522,10 +522,10 @@ function muxUnavailableResult() {
     content: [
       {
         type: "text" as const,
-        text: `Subagents require tmux. ${muxSetupHint()}`,
+        text: `Subagents require a supported terminal multiplexer (tmux, zellij, or herdr). ${muxSetupHint()}`,
       },
     ],
-    details: { error: "tmux not available" },
+    details: { error: "no supported multiplexer available" },
   };
 }
 
@@ -540,7 +540,7 @@ function getArtifactDir(sessionDir: string, sessionId: string): string {
 }
 
 const statusConfig = loadStatusConfig();
-setSubagentTmuxLayout(loadTmuxConfig().layout);
+configureMuxFromConfig();
 
 function formatWidgetRightLabel(snapshot: StatusSnapshot): string {
   if (snapshot.kind === "starting") return " starting… ";
@@ -1039,7 +1039,7 @@ function steerSubagent(
   } catch (error: any) {
     return {
       error:
-        `Failed to deliver message to subagent "${running.name}" via tmux: ` +
+        `Failed to deliver message to subagent "${running.name}" via ${activeMuxName()}: ` +
         `${error?.message ?? String(error)}`,
     };
   }

@@ -2,11 +2,15 @@
  * Integration test harness for pi-interactive-subagents.
  *
  * Provides utilities to:
- * - Detect whether tmux is available
+ * - Detect whether a multiplexer is available
  * - Create isolated test environments with test agent definitions
- * - Start real pi sessions in tmux panes
+ * - Start real pi sessions in multiplexer panes
  * - Poll for file creation and screen output
  * - Clean up panes and temp files after tests
+ *
+ * The runner itself is tmux-specific (focus assertions use tmux commands), so
+ * these integration tests expect to run inside tmux; the mux surface under
+ * test dispatches to whatever backend is detected.
  */
 import { execFileSync } from "node:child_process";
 import {
@@ -32,9 +36,9 @@ import {
   readScreenAsync,
   closeSurface,
   shellEscape,
-} from "../../pi-extension/subagents/tmux.ts";
+} from "../../pi-extension/subagents/mux.ts";
 
-// Re-export tmux primitives for tests
+// Re-export mux primitives for tests
 export {
   createSurface,
   createSurfaceSplit,
@@ -76,7 +80,10 @@ export const PI_TIMEOUT = Number(process.env.PI_TEST_TIMEOUT ?? "120000");
 // ── Backend detection ──
 
 /**
- * Detect whether tmux is available in the current environment.
+ * Multiplexers the integration runner supports. The focus helpers below use
+ * tmux commands directly, so the runner expects to execute inside tmux — the
+ * mux surface under test then dispatches to the detected backend. Unit tests
+ * in test/test.ts cover the zellij/herdr argument building without binaries.
  * Returns ["tmux"] or [].
  */
 export function getAvailableBackends(): string[] {
