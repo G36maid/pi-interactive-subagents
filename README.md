@@ -1,12 +1,12 @@
 # pi-interactive-subagents
 
-Async subagents for [pi](https://github.com/badlogic/pi-mono), running in tmux panes. Spawn a sub-agent, keep working in the main session, and get the result steered back when it finishes. Fully non-blocking.
+Async subagents for [pi](https://github.com/badlogic/pi-mono), running in terminal multiplexer panes. Spawn a sub-agent, keep working in the main session, and get the result steered back when it finishes. Fully non-blocking.
 
-**tmux-only fork.** See [Acknowledgements](#acknowledgements) for the upstream project, which also supports cmux, zellij, and WezTerm.
+Supported multiplexers: **tmux**, **zellij** (≥ 0.44), and **herdr**. See [Acknowledgements](#acknowledgements) for the upstream project, which also supports cmux and WezTerm.
 
 ## How it works
 
-`subagent()` returns immediately. The sub-agent runs in its own tmux pane — a right split off the parent pi pane, so pane creation never steals keyboard focus. A live widget above the input tracks every running sub-agent, and when one finishes, its result is steered into the main session as a notification that triggers a new turn.
+`subagent()` returns immediately. The sub-agent runs in its own pane next to the parent pi pane — pane creation never steals keyboard focus. A live widget above the input tracks every running sub-agent, and when one finishes, its result is steered into the main session as a notification that triggers a new turn.
 
 ```
 ╭─ Subagents ──────────────────────────── 2 running ─╮
@@ -17,7 +17,11 @@ Async subagents for [pi](https://github.com/badlogic/pi-mono), running in tmux p
 
 Spawn several in parallel — they run concurrently and steer results back independently as each finishes.
 
-Panes are kept evenly sized: the extension re-applies an `even-horizontal` layout after every spawn and exit (debounced). The layout is a single constant, `SUBAGENT_TMUX_LAYOUT` in `pi-extension/subagents/tmux.ts` — change it to any named tmux layout (`main-vertical`, `tiled`, …).
+Pane placement per backend:
+
+- **tmux** — a right split off the parent pi pane. Panes are re-balanced with an `even-horizontal` layout after every spawn and exit (debounced); configure it via `tmux.layout` in `subagents.json` (below).
+- **zellij** — zellij splits the focused pane and has no runtime layouts, so each spawn picks the safest placement: split the largest pane in the tab when the halves stay comfortably sized (≥ 50×10, tunable via `PI_SUBAGENT_ZELLIJ_MIN_COLUMNS` / `PI_SUBAGENT_ZELLIJ_MIN_ROWS`), otherwise a full-width stacked pane, otherwise a right split next to the parent pane. Panes are named after the sub-agent. Requires zellij ≥ 0.44 (pane-scoped CLI actions).
+- **herdr** — a right split of the parent pane (`pane split`), labeled with the sub-agent's name. Pane ids stay valid even if you move panes in herdr's UI.
 
 If your shell startup is slow and launch commands get dropped before the prompt is ready, raise the delay:
 
@@ -25,11 +29,17 @@ If your shell startup is slow and launch commands get dropped before the prompt 
 export PI_SUBAGENT_SHELL_READY_DELAY_MS=2500   # default: 500
 ```
 
+If pi is nested inside more than one multiplexer (env vars from an outer one leak into inner panes), force a backend:
+
+```bash
+export PI_SUBAGENT_MUX=tmux   # or zellij | herdr
+```
+
 ## Tools
 
 | Tool | Description |
 | --- | --- |
-| `subagent` | Spawn a sub-agent in a dedicated tmux pane (async) |
+| `subagent` | Spawn a sub-agent in a dedicated multiplexer pane (async) |
 | `subagent_message` | Message a sub-agent by name — steers it if running, resumes its session if finished |
 | `subagents_list` | List available agent definitions |
 | `ask_question` | *(sub-agent sessions only)* Ask the orchestrator a question and wait for the reply |
@@ -168,7 +178,7 @@ Extension behavior is configured via an optional JSON file at pi's standard exte
 }
 ```
 
-`tmux.layout` controls how sub-agent panes are arranged (tmux re-applies it after every spawn/exit, so panes stay balanced). Valid values — same names as tmux's own layouts (`Ctrl+b` `Alt+1..5`):
+`tmux.layout` controls how sub-agent panes are arranged under the **tmux backend** (tmux re-applies it after every spawn/exit, so panes stay balanced). The zellij and herdr backends manage pane placement themselves and ignore this section. Valid values — same names as tmux's own layouts (`Ctrl+b` `Alt+1..5`):
 
 | Layout | Arrangement |
 | --- | --- |
@@ -183,15 +193,24 @@ Invalid config fails fast at startup: unknown keys and bad values are rejected w
 ## Requirements
 
 - [pi](https://github.com/badlogic/pi-mono)
-- [tmux](https://github.com/tmux/tmux)
+- One supported terminal multiplexer:
+  - [tmux](https://github.com/tmux/tmux)
+  - [zellij](https://zellij.dev) ≥ 0.44
+  - [herdr](https://herdr.dev)
+
+Start pi inside one of them:
 
 ```bash
-tmux new -A -s pi 'pi'
+tmux new -A -s pi 'pi'   # or
+zellij --session pi      # then run: pi   (or)
+herdr                    # then run: pi
 ```
+
+pi auto-detects the multiplexer it runs inside. Set `PI_SUBAGENT_MUX=tmux|zellij|herdr` to force one — useful for nested setups (herdr inside tmux, tmux inside herdr, …) where auto-detection can't tell which multiplexer is the innermost. Detection order without the override: tmux → zellij → herdr.
 
 ## Acknowledgements
 
-Forked from [HazAT/pi-interactive-subagents](https://github.com/HazAT/pi-interactive-subagents), which originated the subagent architecture, the multi-multiplexer surface layer, and the status widget; its supervision features were inspired by [RepoPrompt](https://repoprompt.com/).
+Forked from [HazAT/pi-interactive-subagents](https://github.com/HazAT/pi-interactive-subagents), which originated the subagent architecture, the multi-multiplexer surface layer (its zellij and placement logic informs this repo's zellij backend), and the status widget; its supervision features were inspired by [RepoPrompt](https://repoprompt.com/).
 
 ## License
 
