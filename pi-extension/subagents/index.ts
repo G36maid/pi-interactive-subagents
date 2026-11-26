@@ -1766,21 +1766,14 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       name: "subagent",
       label: "Subagent",
       description:
-        "Spawn a sub-agent in a dedicated terminal multiplexer pane — or, when no pane backend is available (or PI_SUBAGENT_MUX=headless is set), as a detached headless process that survives the terminal closing. " +
-        "Call `subagents_list` first to discover available agents — `agent` must be one of those names. " +
-        "This is a fire-and-forget async tool: the call returns immediately with only an acknowledgement. " +
-        "When the sub-agent finishes, the harness AUTOMATICALLY delivers its result as a steer message that wakes you up and starts a new turn — you do not need to do anything to receive it. " +
-        "DO NOT write polling loops, sleep/wait commands, tail/watch scripts, or repeatedly read session/log files to detect completion. DO NOT re-run subagents_list to 'check' whether a sub-agent has finished. All of that is wasted work — the harness handles delivery for you. " +
-        "DO NOT fabricate, assume, or summarize results after calling this tool. " +
-        "After spawning, either end your turn immediately, or work on other independent tasks (including spawning more subagents in parallel). The harness will wake you with the result when it is ready.",
+        "Spawn a sub-agent asynchronously. Call `subagents_list` first — `agent` must be one of those names. " +
+        "Fire-and-forget: the call returns immediately and the result is delivered automatically when the sub-agent finishes. " +
+        "Never poll, sleep, tail logs, or fabricate results. " +
+        "After spawning, end your turn or do other independent work (more spawns included).",
       promptSnippet:
-        "Spawn a sub-agent in a dedicated terminal multiplexer pane (headless detached process when no pane is available). " +
-        "Call `subagents_list` first to discover available agents — `agent` must be one of those names. " +
-        "This is a fire-and-forget async tool: the call returns immediately with only an acknowledgement. " +
-        "When the sub-agent finishes, the harness AUTOMATICALLY delivers its result as a steer message that wakes you up and starts a new turn — you do not need to do anything to receive it. " +
-        "DO NOT write polling loops, sleep/wait commands, tail/watch scripts, or repeatedly read session/log files to detect completion. DO NOT re-run subagents_list to 'check' whether a sub-agent has finished. All of that is wasted work — the harness handles delivery for you. " +
-        "DO NOT fabricate, assume, or summarize results after calling this tool. " +
-        "After spawning, either end your turn immediately, or work on other independent tasks (including spawning more subagents in parallel). The harness will wake you with the result when it is ready.",
+        "Spawn a sub-agent asynchronously: result auto-delivered on completion; never poll or fabricate results. " +
+        "Call `subagents_list` first — `agent` must be one of those names. " +
+        "After spawning, end your turn or do other independent work.",
       parameters: SubagentParams,
 
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -2092,14 +2085,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       name: "subagent_message",
       label: "Message Subagent",
       description:
-        "Send a message to a subagent by name. Names are unique within your session and persist after a subagent finishes, " +
-        "so the SAME name works whether the subagent is running or finished: if it is still running, your message steers its live session; " +
-        "if it has finished, your message resumes that session and continues it. " +
-        "`name` and `message` are both required. " +
-        "Steering a running subagent returns immediately with a local acknowledgement and does NOT, by itself, emit a new result. " +
-        "Resuming is a fire-and-forget async call: when the resumed sub-agent finishes, the harness AUTOMATICALLY delivers its result as a steer message that wakes you up. " +
-        "DO NOT poll, sleep, tail logs, or read session files to detect completion — the harness handles delivery. " +
-        "DO NOT fabricate or assume results. After calling, either end your turn or work on other independent tasks.",
+        "Message a subagent by name. If it is running: steers its live session (headless runs reject steering). " +
+        "If it has finished: resumes its session with the message as a new fire-and-forget task; the result is delivered automatically. " +
+        "`name` and `message` are both required. Never poll, sleep, or fabricate results.",
       promptSnippet:
         "Message a subagent by name: steers it if running, resumes it if finished (same name either way). " +
         "`name` and `message` are required. Steering returns immediately; resuming delivers its result later as a steer message. " +
