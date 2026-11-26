@@ -29,11 +29,20 @@ import {
 } from "./tmux.ts";
 import { isZellijAvailable, zellijSetupHint, zellijBackend } from "./zellij.ts";
 import { isHerdrAvailable, herdrSetupHint, herdrBackend } from "./herdr.ts";
+import {
+  headlessSetupHint,
+  headlessSteerError,
+  isHeadlessSurface,
+  readHeadlessSurface,
+  readHeadlessSurfaceAsync,
+  closeHeadlessSurface,
+  spawnHeadlessScript,
+} from "./headless.ts";
 import { shellEscape } from "./mux-shared.ts";
 
 // ── Backend detection ──
 
-export type MuxBackendId = "tmux" | "zellij" | "herdr";
+export type MuxBackendId = "tmux" | "zellij" | "herdr" | "headless";
 
 export interface MuxSurfaceBackend {
   createSurface(name: string): string;
@@ -56,7 +65,7 @@ const BACKENDS: Record<MuxBackendId, { available: () => boolean; hint: () => str
 
 function muxPreference(): MuxBackendId | null {
   const pref = (process.env.PI_SUBAGENT_MUX ?? "").trim().toLowerCase();
-  if (pref === "tmux" || pref === "zellij" || pref === "herdr") return pref;
+  if (pref === "tmux" || pref === "zellij" || pref === "herdr" || pref === "headless") return pref;
   return null;
 }
 
@@ -69,20 +78,25 @@ function muxPreference(): MuxBackendId | null {
 export function getMuxBackend(): MuxBackendId | null {
   const pref = muxPreference();
   if (pref) {
-    return BACKENDS[pref].available() ? pref : null;
+    // headless is always available (it is just a detached process); pane
+    // backends must prove themselves.
+    return pref === "headless" ? pref : BACKENDS[pref].available() ? pref : null;
   }
 
   if (process.env.PI_SUBAGENT_MUX) {
     const raw = process.env.PI_SUBAGENT_MUX.trim();
     throw new Error(
-      `PI_SUBAGENT_MUX="${raw}" is not a supported multiplexer (tmux, zellij, herdr).`,
+      `PI_SUBAGENT_MUX="${raw}" is not a supported multiplexer (tmux, zellij, herdr, headless).`,
     );
   }
 
   if (isTmuxAvailable()) return "tmux";
   if (isZellijAvailable()) return "zellij";
   if (isHerdrAvailable()) return "herdr";
-  return null;
+  // No pane backend: fall back to detached-process subagents so spawning
+  // works anywhere (pi -p, a bare shell, a service). Pane users never hit
+  // this — their backend is detected above.
+  return "headless";
 }
 
 export function isMuxAvailable(): boolean {
@@ -107,17 +121,19 @@ export function muxSetupHint(): string {
       ? `PI_SUBAGENT_MUX="${raw}" is not supported. `
       : "";
   const pref = muxPreference();
+  if (pref === "headless") return prefix + headlessSetupHint();
   if (pref) return prefix + BACKENDS[pref].hint();
   return (
     prefix +
-    "Start pi inside tmux (`tmux new -A -s pi 'pi'`), zellij (`zellij --session pi`, then run `pi`), or herdr (`herdr`, then run `pi`)."
+    "Start pi inside tmux (`tmux new -A -s pi 'pi'`), zellij (`zellij --session pi`, then run `pi`), or herdr (`herdr`, then run `pi`) — " +
+    headlessSetupHint()
   );
 }
 
 function requireBackend(): MuxSurfaceBackend {
   const backend = getMuxBackend();
-  if (!backend) {
-    throw new Error(`No supported terminal multiplexer found. ${muxSetupHint()}`);
+  if (!backend || backend === "headless") {
+    throw new Error(`No terminal-multiplexer pane backend found. ${muxSetupHint()}`);
   }
   return BACKENDS[backend].surface;
 }
@@ -141,6 +157,11 @@ export { shellEscape };
  * herdr: a right split of the parent pane). Returns a surface id.
  */
 export function createSurface(name: string): string {
+  if (getMuxBackend() === "headless") {
+    // Headless surfaces are created by the launcher (createHeadlessSurface in
+    // index.ts) — it owns the artifact dir the log file lives under.
+    throw new Error("Headless subagents are launched by the subagent tool, not via createSurface.");
+  }
   return requireBackend().createSurface(name);
 }
 
@@ -153,6 +174,9 @@ export function createSurfaceSplit(
   direction: "left" | "right" | "up" | "down",
   fromSurface?: string,
 ): string {
+  if (getMuxBackend() === "headless") {
+    throw new Error("Headless subagents have no panes to split.");
+  }
   return requireBackend().createSurfaceSplit(name, direction, fromSurface);
 }
 
@@ -161,6 +185,9 @@ export function createSurfaceSplit(
  * then submits with Enter).
  */
 export function sendCommand(surface: string, command: string): void {
+  if (isHeadlessSurface(surface)) {
+    throw headlessSteerError();
+  }
   requireBackend().sendCommand(surface, command);
 }
 
@@ -175,11 +202,18 @@ export function sendCommand(surface: string, command: string): void {
  *
  * Returns the script path.
  */
-export function sendLongCommand(
-  surface: string,
-  command: string,
-  options?: { scriptPath?: string; scriptPreamble?: string },
-): string {
+export interface LaunchScriptOptions {
+  scriptPath?: string;
+  scriptPreamble?: string;
+  /** Headless spawns: written at spawn time beside the session file. */
+  headless?: { sessionFile: string; name: string };
+}
+
+/**
+ * Write the launch script for a subagent command (shared by pane and headless
+ * launches so both run byte-identical scripts). Returns the script path.
+ */
+export function writeLaunchScript(command: string, options?: LaunchScriptOptions): string {
   const scriptPath =
     options?.scriptPath ??
     join(
@@ -198,6 +232,31 @@ export function sendLongCommand(
   writeFileSync(scriptPath, scriptParts.join("\n") + "\n", {
     mode: 0o755,
   });
+  return scriptPath;
+}
+
+/**
+ * Run a launch script on a surface. Panes: write the script, type `bash <it>`
+ * into the pane. Headless surfaces ("headless://…"): write the same script and
+ * spawn it as a detached process group instead — there is no pane to type in.
+ *
+ * Returns the script path.
+ */
+export function sendLongCommand(
+  surface: string,
+  command: string,
+  options?: LaunchScriptOptions,
+): string {
+  const scriptPath = writeLaunchScript(command, options);
+
+  if (isHeadlessSurface(surface)) {
+    if (!options?.headless) {
+      throw new Error("Headless launches require options.headless (session file + name) for the resume lock.");
+    }
+    spawnHeadlessScript(surface, scriptPath, options.headless.sessionFile, options.headless.name);
+    return scriptPath;
+  }
+
   sendCommand(surface, `bash ${shellEscape(scriptPath)}`);
   return scriptPath;
 }
@@ -206,6 +265,7 @@ export function sendLongCommand(
  * Read the last `lines` lines of a pane's screen (sync).
  */
 export function readScreen(surface: string, lines = 50): string {
+  if (isHeadlessSurface(surface)) return readHeadlessSurface(surface, lines);
   return requireBackend().readScreen(surface, lines);
 }
 
@@ -213,6 +273,7 @@ export function readScreen(surface: string, lines = 50): string {
  * Read the last `lines` lines of a pane's screen (async).
  */
 export async function readScreenAsync(surface: string, lines = 50): Promise<string> {
+  if (isHeadlessSurface(surface)) return readHeadlessSurfaceAsync(surface, lines);
   return requireBackend().readScreenAsync(surface, lines);
 }
 
@@ -220,6 +281,10 @@ export async function readScreenAsync(surface: string, lines = 50): Promise<stri
  * Close a pane.
  */
 export function closeSurface(surface: string): void {
+  if (isHeadlessSurface(surface)) {
+    closeHeadlessSurface(surface);
+    return;
+  }
   requireBackend().closeSurface(surface);
 }
 

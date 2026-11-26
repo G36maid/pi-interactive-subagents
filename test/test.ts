@@ -2814,9 +2814,21 @@ describe("mux.ts backend detection", () => {
     }
   });
 
-  it("detects no backend when no multiplexer env is present", () => {
-    assert.equal(getMuxBackend(), null);
-    assert.equal(isMuxAvailable(), false);
+  it("falls back to the headless backend when no multiplexer env is present", () => {
+    // Without a pane multiplexer, spawning still works: detached-process
+    // subagents. isMuxAvailable() is therefore true everywhere.
+    assert.equal(getMuxBackend(), "headless");
+    assert.equal(isMuxAvailable(), true);
+  });
+
+  it("PI_SUBAGENT_MUX=headless forces detached-process subagents", () => {
+    process.env.PI_SUBAGENT_MUX = "headless";
+    try {
+      assert.equal(getMuxBackend(), "headless");
+      assert.equal(isMuxAvailable(), true);
+    } finally {
+      delete process.env.PI_SUBAGENT_MUX;
+    }
   });
 
   it("refuses an unsupported PI_SUBAGENT_MUX value instead of silently ignoring it", () => {

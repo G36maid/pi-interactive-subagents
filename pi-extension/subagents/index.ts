@@ -18,6 +18,7 @@ import {
   isMuxAvailable,
   muxSetupHint,
   activeMuxName,
+  getMuxBackend,
   createSurface,
   sendCommand,
   sendLongCommand,
@@ -27,6 +28,13 @@ import {
   readScreen,
   configureMuxFromConfig,
 } from "./mux.ts";
+import {
+  createHeadlessSurface,
+  headlessLockStatus,
+  readHeadlessLock,
+  clearHeadlessLock,
+  isHeadlessSurface,
+} from "./headless.ts";
 
 import {
   countSessionEntryLines,
@@ -1234,10 +1242,18 @@ async function launchSubagent(
 
   // Use pre-created surface (parallel mode) or create a new one.
   // For new surfaces, pause briefly so the shell is ready before sending the command.
-  const surfacePreCreated = !!options?.surface;
-  const surface = options?.surface ?? createSurface(params.name);
-  if (!surfacePreCreated) {
-    await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
+  // Headless backend: no pane at all — reserve a log-backed surface (its id
+  // goes into the child's env) and spawn detached at sendLongCommand below.
+  const isHeadless = getMuxBackend() === "headless";
+  let surface: string;
+  if (isHeadless) {
+    surface = createHeadlessSurface(artifactDir, params.name, id);
+  } else {
+    const surfacePreCreated = !!options?.surface;
+    surface = options?.surface ?? createSurface(params.name);
+    if (!surfacePreCreated) {
+      await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
+    }
   }
 
   const launchBehavior = resolveLaunchBehavior(params, agentDefs);
@@ -1255,10 +1271,22 @@ async function launchSubagent(
   mkdirSync(dirname(activityFile), { recursive: true });
   const { inheritsConversationContext } = launchBehavior;
 
+  // Claude Code CLI subagents are driven through a pane; headless spawns of
+  // them would need claude -p plumbing — refuse rather than misbehave.
+  if (isHeadless && agentDefs?.cli === "claude") {
+    throw new Error(
+      `Claude Code CLI subagents require a multiplexer pane. ` +
+        `Unset PI_SUBAGENT_MUX or start pi inside tmux/zellij/herdr.`,
+    );
+  }
+
   // Build the task message
   // Only full-context fork mode inherits prior conversation state.
   // Blank-session modes need the wrapper instructions and artifact-backed handoff.
-  const modeHint = agentDefs?.autoExit
+  const modeHint = isHeadless
+    ? "This run is headless and one-shot: work autonomously within this single run, then finish. " +
+      "Your final message is returned to the orchestrator. You cannot ask questions or receive input mid-run."
+    : agentDefs?.autoExit
     ? "Complete your task autonomously. When you are finished, simply stop — your session ends automatically."
     : "Complete your task. The user can interact with you at any time, and the session ends when the user exits the pane.";
   const summaryInstruction = agentDefs?.autoExit
@@ -1345,8 +1373,11 @@ async function launchSubagent(
 
   // ── Pi CLI path ──
 
-  // Build pi command
+  // Build pi command. Headless: -p (print mode) — the child has no TTY, so
+  // the interactive TUI would abort its request immediately; -p runs the
+  // same agent loop one-shot and exits when the task completes.
   const parts: string[] = ["pi"];
+  if (isHeadless) parts.push("-p");
   parts.push("--session", shellEscape(subagentSessionFile));
 
   const subagentDonePath = join(SUBAGENTS_DIR, "subagent-done.ts");
@@ -1386,6 +1417,12 @@ async function launchSubagent(
   // Apply model, identity, and the default-deny tool/extension restriction via
   // the shared helper (same code path resume uses — they can't drift).
   applySandboxToParts(parts, loadout, { artifactDir, name: params.name });
+
+  if (isHeadless) {
+    // A one-shot headless run has no next turn: deny ask_question so the agent
+    // never parks waiting for a reply that cannot arrive.
+    parts.push("-xt", shellEscape("ask_question"));
+  }
 
   // Build env prefix: subagent identity + config dir propagation + spawn allowlist
   const envParts: string[] = [];
@@ -1461,6 +1498,9 @@ async function launchSubagent(
       `# Session: ${subagentSessionFile}`,
       `# Surface: ${surface}`,
     ].join("\n"),
+    ...(isHeadless
+      ? { headless: { sessionFile: subagentSessionFile, name: params.name } }
+      : {}),
   });
 
   const running: RunningSubagent = {
@@ -1602,6 +1642,7 @@ async function watchSubagent(
       }
 
       closeSurface(surface);
+      clearHeadlessLock(sessionFile);
       runningSubagents.delete(running.id);
 
       return { name, task, summary, exitCode: result.exitCode, elapsed, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
@@ -1630,6 +1671,7 @@ async function watchSubagent(
     const subagentSessionId = existsSync(sessionFile) ? getSessionId(sessionFile) : null;
 
     closeSurface(surface);
+    clearHeadlessLock(sessionFile);
     runningSubagents.delete(running.id);
 
     return {
@@ -1644,9 +1686,17 @@ async function watchSubagent(
       ...(stats ? { stats } : {}),
     };
   } catch (err: any) {
-    try {
-      closeSurface(surface);
-    } catch {}
+    // Headless children are detached on purpose: they outlive the parent. An
+    // aborted watcher (parent turn ended, pi exited, session shutdown) must
+    // NOT kill them — the .headless lock stays as the "still running" marker
+    // so a restarted parent can refuse a corrupting resume and a later one
+    // can pick the session up once the process exits on its own.
+    if (!isHeadlessSurface(surface)) {
+      try {
+        closeSurface(surface);
+      } catch {}
+      clearHeadlessLock(sessionFile);
+    }
     runningSubagents.delete(running.id);
 
     if (signal.aborted) {
@@ -1716,7 +1766,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       name: "subagent",
       label: "Subagent",
       description:
-        "Spawn a sub-agent in a dedicated terminal multiplexer pane. " +
+        "Spawn a sub-agent in a dedicated terminal multiplexer pane — or, when no pane backend is available (or PI_SUBAGENT_MUX=headless is set), as a detached headless process that survives the terminal closing. " +
         "Call `subagents_list` first to discover available agents — `agent` must be one of those names. " +
         "This is a fire-and-forget async tool: the call returns immediately with only an acknowledgement. " +
         "When the sub-agent finishes, the harness AUTOMATICALLY delivers its result as a steer message that wakes you up and starts a new turn — you do not need to do anything to receive it. " +
@@ -1724,7 +1774,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         "DO NOT fabricate, assume, or summarize results after calling this tool. " +
         "After spawning, either end your turn immediately, or work on other independent tasks (including spawning more subagents in parallel). The harness will wake you with the result when it is ready.",
       promptSnippet:
-        "Spawn a sub-agent in a dedicated terminal multiplexer pane. " +
+        "Spawn a sub-agent in a dedicated terminal multiplexer pane (headless detached process when no pane is available). " +
         "Call `subagents_list` first to discover available agents — `agent` must be one of those names. " +
         "This is a fire-and-forget async tool: the call returns immediately with only an acknowledgement. " +
         "When the sub-agent finishes, the harness AUTOMATICALLY delivers its result as a steer message that wakes you up and starts a new turn — you do not need to do anything to receive it. " +
@@ -2177,28 +2227,54 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         const resumedSessionId = entry.sessionId ?? getSessionId(sessionPath) ?? requestedName;
 
+        // Headless lock guard: a headless run that survived a parent restart is
+        // still appending to this session file — resuming would corrupt it.
+        // A stale lock (process gone) is cleared as a side effect.
+        if (headlessLockStatus(sessionPath) === "running") {
+          const lock = readHeadlessLock(sessionPath);
+          const err =
+            `Subagent "${requestedName}" survived a restart and is still running headless (pid ${lock?.pid}). ` +
+            `Wait for the process to exit, then message it again — the lock clears itself once it is gone.`;
+          return { content: [{ type: "text", text: err }], details: { error: err } };
+        }
+
         // Record entry count before resuming so we can extract new messages.
         // Count lines cheaply (no per-line JSON.parse) so resuming a large
         // transcript doesn't block the UI.
         const entryCountBefore = countSessionEntryLines(sessionPath);
 
-        const surface = createSurface(name);
-        await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
+        const sessionId = ctx.sessionManager.getSessionId();
+        const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
 
-        // Build pi resume command
-        const parts = ["pi", "--session", shellEscape(sessionPath)];
+        // Headless backend: no pane — spawn the resume as a fresh detached run.
+        const isHeadlessResume = getMuxBackend() === "headless";
+        let surface: string;
+        if (isHeadlessResume) {
+          surface = createHeadlessSurface(artifactDir, name, id);
+        } else {
+          surface = createSurface(name);
+          await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
+        }
+
+        // Build pi resume command. Headless: -p (no TTY — see launchSubagent).
+        const parts = ["pi"];
+        if (isHeadlessResume) parts.push("-p");
+        parts.push("--session", shellEscape(sessionPath));
 
         // Load subagent-done extension so the agent can self-terminate if needed
         const subagentDonePath = join(SUBAGENTS_DIR, "subagent-done.ts");
         parts.push("-e", shellEscape(subagentDonePath));
 
-        const sessionId = ctx.sessionManager.getSessionId();
-        const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
         const activityFile = getSubagentActivityFile(artifactDir, id);
         mkdirSync(dirname(activityFile), { recursive: true });
 
         // Replay the model, identity, and default-deny tool/extension sandbox.
         applySandboxToParts(parts, loadout, { artifactDir, name });
+
+        if (isHeadlessResume) {
+          // One-shot headless runs cannot answer ask_question.
+          parts.push("-xt", shellEscape("ask_question"));
+        }
 
         let resumeMsgFile: string | undefined;
         if (params.message) {
@@ -2265,6 +2341,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             `# Surface: ${surface}`,
             ...(resumeMsgFile ? [`# Resume message file: ${resumeMsgFile}`] : []),
           ].join("\n"),
+          ...(isHeadlessResume
+            ? { headless: { sessionFile: sessionPath, name } }
+            : {}),
         });
 
         // Register as a running subagent for widget tracking

@@ -1,8 +1,18 @@
 # pi-interactive-subagents
 
-Async subagents for [pi](https://github.com/badlogic/pi-mono), running in terminal multiplexer panes. Spawn a sub-agent, keep working in the main session, and get the result steered back when it finishes. Fully non-blocking.
+Async subagents for [pi](https://github.com/badlogic/pi-mono), running in terminal multiplexer panes — or as detached headless processes when no multiplexer is available. Spawn a sub-agent, keep working in the main session, and get the result steered back when it finishes. Fully non-blocking.
 
 Supported multiplexers: **tmux**, **zellij** (≥ 0.44), and **herdr**. See [Acknowledgements](#acknowledgements) for the upstream project, which also supports cmux and WezTerm.
+
+## Headless mode
+
+When pi is not running inside a multiplexer (or `PI_SUBAGENT_MUX=headless` is set), subagents are spawned as **detached processes** instead of panes:
+
+- The same launch script runs as a `setsid` process group, so the subagent survives the parent pi, the terminal, and a dead multiplexer.
+- stdout/stderr go to a log under the session's `artifacts/<id>/headless-logs/`; the completion sentinel lands there like on a pane screen.
+- A `<sessionFile>.headless` lock records the live pid. If the parent dies mid-run, a restarted parent that resumes the same session refuses to double-run it ("still running headless, pid N") and clears the lock once the process exits on its own.
+- Running headless subagents **cannot be steered** (a one-shot run has no input); `ask_question` is denied. Finished ones resume by name as usual — a fresh detached run with the same sandbox snapshot.
+- Spawning from a `pi -p` parent works the same way, but the parent exits after its turn, so the watcher cannot deliver the result to that parent; the child still completes on its own, and a later session resuming the same parent session can pick it up.
 
 ## How it works
 
@@ -22,6 +32,7 @@ Pane placement per backend:
 - **tmux** — a right split off the parent pi pane. Panes are re-balanced with an `even-horizontal` layout after every spawn and exit (debounced); configure it via `tmux.layout` in `subagents.json` (below).
 - **zellij** — zellij splits the focused pane and has no runtime layouts, so each spawn picks the safest placement: split the largest pane in the tab when the halves stay comfortably sized (≥ 50×10, tunable via `PI_SUBAGENT_ZELLIJ_MIN_COLUMNS` / `PI_SUBAGENT_ZELLIJ_MIN_ROWS`), otherwise a full-width stacked pane, otherwise a right split next to the parent pane. Panes are named after the sub-agent. Requires zellij ≥ 0.44 (pane-scoped CLI actions).
 - **herdr** — a right split of the parent pane (`pane split`), labeled with the sub-agent's name. Pane ids stay valid even if you move panes in herdr's UI.
+- **headless** — no pane: a detached process group writing to a log file (see [Headless mode](#headless-mode)). Auto-selected when no pane multiplexer is detected; force with `PI_SUBAGENT_MUX=headless` to keep subagents alive across tmux restarts.
 
 If your shell startup is slow and launch commands get dropped before the prompt is ready, raise the delay:
 
@@ -32,7 +43,7 @@ export PI_SUBAGENT_SHELL_READY_DELAY_MS=2500   # default: 500
 If pi is nested inside more than one multiplexer (env vars from an outer one leak into inner panes), force a backend:
 
 ```bash
-export PI_SUBAGENT_MUX=tmux   # or zellij | herdr
+export PI_SUBAGENT_MUX=tmux   # or zellij | herdr | headless
 ```
 
 ## Tools
