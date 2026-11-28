@@ -158,30 +158,46 @@ export function loadTmuxConfig(configPath = defaultSubagentsConfigPath()): TmuxC
 
 let rebalanceTimer: ReturnType<typeof setTimeout> | null = null;
 
+function applyTmuxLayout(target: string): void {
+  try {
+    // -t <pane> resolves to that pane's window; does not change focus.
+    execFileSync("tmux", ["select-layout", "-t", target, subagentTmuxLayout], {
+      encoding: "utf8",
+    });
+  } catch {
+    // Pane/window may be gone; balancing is best-effort.
+  }
+}
+
 /**
  * Re-balance subagent panes so repeated splits don't leave them lopsided.
  * tmux halves the target pane on every split and dumps freed space onto a
  * neighbor on close, so without this panes drift to wildly uneven widths.
  * Applies the configured layout (subagentTmuxLayout) to the parent pi window.
- * Debounced so a burst of parallel spawns or staggered exits collapses into a
- * single layout call,
- * and non-fatal: a cosmetic resize must never break spawning or watching.
+ *
+ * On spawn (`immediate: true`), applies the layout synchronously before
+ * returning: parallel `subagent` tool calls run `createSurface()` back-to-back
+ * in the same tick before awaiting shell startup, so a debounced layout would
+ * never fire between splits and `$TMUX_PANE` would be halved until tmux fails
+ * with `no space for a new pane`. On close (`immediate: false`), debounces
+ * staggered exits into a single layout call. Non-fatal either way: a cosmetic
+ * resize must never break spawning or watching.
  */
-function rebalanceSurfaces(hintPane?: string): void {
+function rebalanceSurfaces(hintPane?: string, options?: { immediate?: boolean }): void {
   // Prefer the parent pi pane (stable; survives a closing subagent pane).
   const target = process.env.TMUX_PANE ?? hintPane;
   if (!target) return;
-  if (rebalanceTimer) clearTimeout(rebalanceTimer);
+  if (rebalanceTimer) {
+    clearTimeout(rebalanceTimer);
+    rebalanceTimer = null;
+  }
+  if (options?.immediate) {
+    applyTmuxLayout(target);
+    return;
+  }
   rebalanceTimer = setTimeout(() => {
     rebalanceTimer = null;
-    try {
-      // -t <pane> resolves to that pane's window; does not change focus.
-      execFileSync("tmux", ["select-layout", "-t", target, subagentTmuxLayout], {
-        encoding: "utf8",
-      });
-    } catch {
-      // Pane/window may be gone; balancing is best-effort.
-    }
+    applyTmuxLayout(target);
   }, 120);
 }
 
@@ -230,7 +246,7 @@ export function createTmuxSurfaceSplit(
     throw new Error(`Unexpected tmux split-window output: ${pane}`);
   }
 
-  rebalanceSurfaces(pane);
+  rebalanceSurfaces(pane, { immediate: true });
   return pane;
 }
 

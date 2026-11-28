@@ -193,5 +193,23 @@ for (const backend of backends) {
         unlinkSync(filePath);
       } catch {}
     });
+
+    it("creates >6 surfaces in a synchronous burst without failing", () => {
+      const surfaces: string[] = [];
+      try {
+        for (let i = 0; i < 8; i++) {
+          surfaces.push(createTrackedSurface(env, `burst-${i}`));
+        }
+        assert.equal(surfaces.length, 8);
+        assert.equal(new Set(surfaces).size, 8);
+      } finally {
+        for (const surface of surfaces) {
+          try {
+            closeSurface(surface);
+          } catch {}
+          untrackSurface(env, surface);
+        }
+      }
+    });
   });
 }

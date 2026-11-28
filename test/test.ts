@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
@@ -32,6 +33,7 @@ import {
 
 import { defaultSubagentsConfigPath } from "../pi-extension/subagents/config.ts";
 import {
+  createTmuxSurface,
   DEFAULT_TMUX_LAYOUT,
   TMUX_LAYOUTS,
   getSubagentTmuxLayout,
@@ -2782,6 +2784,62 @@ describe("tmux.ts", () => {
       assert.ok(escaped.endsWith("'"));
       // Inside single quotes, everything is literal
       assert.ok(escaped.includes("$world"));
+    });
+  });
+
+  describe("createTmuxSurface burst rebalancing", () => {
+    function hasTmuxBinary(): boolean {
+      try {
+        execFileSync("sh", ["-c", "command -v tmux"], { stdio: "ignore" });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    it("creates >6 surfaces synchronously in a 160x40 window without running out of pane space", (t) => {
+      if (!hasTmuxBinary()) {
+        t.skip("tmux binary not available");
+        return;
+      }
+
+      const prevTmux = process.env.TMUX;
+      const prevPane = process.env.TMUX_PANE;
+      const prevLayout = getSubagentTmuxLayout();
+
+      for (const layout of ["even-horizontal", "main-vertical"] as const) {
+        const socket = `pi-subagents-burst-${layout}-${process.pid}-${Date.now()}`;
+        try {
+          execFileSync("tmux", ["-L", socket, "new-session", "-d", "-x", "160", "-y", "40", "-s", "test", "sleep 30"], {
+            encoding: "utf8",
+          });
+          const info = execFileSync(
+            "tmux",
+            ["-L", socket, "display-message", "-p", "-t", "test", "#{socket_path},#{pid},0 #{pane_id}"],
+            { encoding: "utf8" },
+          ).trim();
+          const [tmuxEnv, parentPane] = info.split(" ");
+          process.env.TMUX = tmuxEnv;
+          process.env.TMUX_PANE = parentPane;
+          setSubagentTmuxLayout(layout);
+
+          // Simulate a parallel burst of 8 subagent launches in a single tick
+          // (all createTmuxSurface calls run synchronously before any timer fires).
+          const created: string[] = [];
+          for (let i = 0; i < 8; i++) {
+            created.push(createTmuxSurface(`burst-${i}`));
+          }
+          assert.equal(created.length, 8);
+          assert.equal(new Set(created).size, 8);
+        } finally {
+          restoreEnvVar("TMUX", prevTmux);
+          restoreEnvVar("TMUX_PANE", prevPane);
+          setSubagentTmuxLayout(prevLayout);
+          try {
+            execFileSync("tmux", ["-L", socket, "kill-server"], { stdio: "ignore" });
+          } catch {}
+        }
+      }
     });
   });
 });
