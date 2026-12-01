@@ -1853,9 +1853,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         "Never poll, sleep, tail logs, or fabricate results. " +
         "After spawning, end your turn or do other independent work (more spawns included).",
       promptSnippet:
-        "Spawn a sub-agent asynchronously: result auto-delivered on completion; never poll or fabricate results. " +
-        "Call `subagents_list` first — `agent` must be one of those names. " +
-        "After spawning, end your turn or do other independent work.",
+        "Spawn an async sub-agent; result auto-delivered. Call `subagents_list` first — never poll.",
       parameters: SubagentParams,
 
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -2121,13 +2119,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       name: "subagents_list",
       label: "List Subagents",
       description:
-        "List all available subagent definitions. " +
-        "Scans project-local .pi/agents/, global ~/.pi/agent/agents/, and package-bundled agents/ directories. " +
-        "With duplicate names, project-local overrides global, which overrides package-bundled.",
-      promptSnippet:
-        "List all available subagent definitions. " +
-        "Scans project-local .pi/agents/, global ~/.pi/agent/agents/, and package-bundled agents/ directories. " +
-        "With duplicate names, project-local overrides global, which overrides package-bundled.",
+        "List available subagent definitions. Call before `subagent` — `agent` must be one of the returned names.",
       parameters: Type.Object({}),
 
       async execute() {
@@ -2180,9 +2172,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         "If it has finished: resumes its session with the message as a new fire-and-forget task; the result is delivered automatically. " +
         "`name` and `message` are both required. Never poll, sleep, or fabricate results.",
       promptSnippet:
-        "Message a subagent by name: steers it if running, resumes it if finished (same name either way). " +
-        "`name` and `message` are required. Steering returns immediately; resuming delivers its result later as a steer message. " +
-        "Do not poll or fabricate results.",
+        "Steer a running subagent by name, or resume a finished one; never poll.",
       parameters: Type.Object({
         name: Type.String({
           description:
