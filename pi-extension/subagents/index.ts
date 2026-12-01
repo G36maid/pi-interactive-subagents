@@ -52,6 +52,12 @@ import {
   type SubagentLoadout,
 } from "./session.ts";
 import {
+  ASYNC_STATUS_SNAPSHOT_PREFIX,
+  buildAsyncStatusSnapshot,
+  type AsyncSnapshotCacheEntry,
+  type AsyncSnapshotTerminalOverride,
+  type AsyncStatusSnapshotInput,
+  type AsyncStatusSnapshotState,
   type StatusSnapshot,
   type SubagentStatusState,
   advanceStatusState,
@@ -641,6 +647,8 @@ interface RunningSubagent {
   abortController?: AbortController;
   cli?: string;
   sentinelFile?: string;
+  /** Resolved model (param override or agent default) — reported on the rpc snapshot. */
+  model?: string | null;
   statusState: SubagentStatusState;
   /**
    * When true, status transitions (stalled/recovered) do not wake the parent
@@ -774,6 +782,7 @@ function updateWidget() {
 
   if (runningSubagents.size === 0) {
     latestCtx.ui.setWidget("subagent-status", undefined);
+    clearAsyncStatusSnapshot();
     if (widgetInterval) {
       clearInterval(widgetInterval);
       widgetInterval = null;
@@ -794,6 +803,78 @@ function updateWidget() {
     },
     { placement: "aboveEditor" },
   );
+
+  emitAsyncStatusSnapshot();
+}
+
+// ── Async status snapshot (rpc hosts) ────────────────────────────────────────────
+//
+// The human-facing surface is the "subagent-status" widget above. Rpc hosts
+// (T3 Code and friends) cannot consume a render closure: they read the
+// `subagent-async` widget's `widgetLines` over pi's rpc extension-UI channel,
+// looking for a PI_SUBAGENT_ASYNC_JSON: snapshot line. See status.ts for the
+// wire format. Both widgets are maintained from the same state.
+
+const ASYNC_WIDGET_KEY = "subagent-async";
+let asyncSnapshotCache = new Map<string, AsyncSnapshotCacheEntry>();
+let lastAsyncSnapshotContent: string | null = null;
+
+function rpcAsyncSnapshotEnabled(): boolean {
+  // ctx.mode is "rpc" on rpc hosts; older pi builds lack the field, in which
+  // case there is no rpc host listening and the snapshot is pointless.
+  return !!latestCtx?.hasUI && (latestCtx as any).mode === "rpc";
+}
+
+function emitAsyncStatusSnapshot(
+  terminal?: { running: { id: string; name: string; agent?: string; model?: string | null; startTime: number; statusState: SubagentStatusState }; state: AsyncStatusSnapshotState; endedAt: number },
+): void {
+  if (!rpcAsyncSnapshotEnabled()) return;
+
+  const agents: AsyncStatusSnapshotInput[] = Array.from(runningSubagents.values()).map((r) => ({
+    id: r.id,
+    name: r.name,
+    agent: r.agent,
+    model: r.model ?? null,
+    startTime: r.startTime,
+    statusState: r.statusState,
+  }));
+
+  const snapshot = buildAsyncStatusSnapshot({
+    agents,
+    terminal: terminal ? { input: terminal.running, state: terminal.state, endedAt: terminal.endedAt } : undefined,
+    cache: asyncSnapshotCache,
+  });
+
+  // Compare with generatedAt zeroed so the 1s refresh tick doesn't re-send
+  // an unchanged snapshot just because the timestamp moved.
+  const content = JSON.stringify({ ...snapshot, generatedAt: 0 });
+  if (content === lastAsyncSnapshotContent) return;
+  lastAsyncSnapshotContent = content;
+
+  try {
+    latestCtx!.ui.setWidget(ASYNC_WIDGET_KEY, [ASYNC_STATUS_SNAPSHOT_PREFIX + JSON.stringify(snapshot)]);
+  } catch {
+    // A failed rpc widget update must never break spawning or watching.
+  }
+}
+
+function clearAsyncStatusSnapshot(): void {
+  asyncSnapshotCache = new Map();
+  if (lastAsyncSnapshotContent === null) return;
+  lastAsyncSnapshotContent = null;
+  if (!rpcAsyncSnapshotEnabled()) return;
+  try {
+    latestCtx!.ui.setWidget(ASYNC_WIDGET_KEY, undefined);
+  } catch {
+    // Same as above — best effort only.
+  }
+}
+
+/** Map a finished run's result to its final snapshot state. */
+function terminalAsyncStateFor(result: { exitCode?: number; error?: string; errorMessage?: string }): AsyncStatusSnapshotState {
+  if (result.error === "cancelled") return "stopped";
+  if (result.error || result.errorMessage || (result.exitCode ?? 1) !== 0) return "failed";
+  return "complete";
 }
 
 /**
@@ -1360,6 +1441,7 @@ async function launchSubagent(
       launchScriptFile,
       cli: "claude",
       sentinelFile,
+      model: effectiveModel ?? undefined,
       interactive: effectiveInteractive,
       statusState: createStatusState({
         source: "claude",
@@ -1513,6 +1595,7 @@ async function launchSubagent(
     sessionFile: subagentSessionFile,
     launchScriptFile,
     activityFile,
+    model: effectiveModel ?? undefined,
     interactive: effectiveInteractive,
     statusState: createStatusState({
       source: "pi",
@@ -1902,6 +1985,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // Fire-and-forget: start watching in background
         watchSubagent(running, watcherAbort.signal)
           .then((result) => {
+            // Report the terminal state to rpc hosts BEFORE the run leaves the
+            // snapshot — updateWidget() below drops it, and a host that never
+            // saw the terminal transition keeps its tracking entry open.
+            emitAsyncStatusSnapshot({ running, state: terminalAsyncStateFor(result), endedAt: Date.now() });
             updateWidget(); // reflect removal from Map immediately
 
             const presentation = resolveResultPresentation(result, running.name);
@@ -1928,6 +2015,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             );
           })
           .catch((err) => {
+            emitAsyncStatusSnapshot({ running, state: "failed", endedAt: Date.now() });
             updateWidget();
             pi.sendMessage(
               {
@@ -1954,6 +2042,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           ],
           details: {
             id: running.id,
+            // rpc hosts (T3 Code) key their async-subagent tracking on this
+            // field from the subagent tool result; keep it in sync with the
+            // snapshot run ids.
+            asyncId: running.id,
             name: params.name,
             task: params.task,
             agent: params.agent,
@@ -2344,6 +2436,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           sessionFile: sessionPath,
           launchScriptFile,
           activityFile,
+          model: loadout.model ?? undefined,
           interactive,
           statusState: createStatusState({
             source: "pi",
@@ -2360,6 +2453,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         watchSubagent(running, watcherAbort.signal)
           .then((result) => {
+            emitAsyncStatusSnapshot({ running, state: terminalAsyncStateFor(result), endedAt: Date.now() });
             updateWidget();
 
             const allEntries = getNewEntries(sessionPath, entryCountBefore);
@@ -2393,6 +2487,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             );
           })
           .catch((err) => {
+            emitAsyncStatusSnapshot({ running, state: "failed", endedAt: Date.now() });
             updateWidget();
             pi.sendMessage(
               {
@@ -2409,6 +2504,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           content: [{ type: "text", text: `Session "${name}" resumed.` }],
           details: {
             id,
+            asyncId: id,
             name,
             sessionId: resumedSessionId,
             sessionFile: sessionPath,
