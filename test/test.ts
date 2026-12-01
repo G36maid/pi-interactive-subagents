@@ -53,6 +53,11 @@ import {
   observeStatus,
   loadStatusConfig,
   parseStatusConfig,
+  ASYNC_STATUS_SNAPSHOT_PREFIX,
+  buildAsyncStatusSnapshot,
+  type AsyncSnapshotCacheEntry,
+  type AsyncStatusSnapshotInput,
+  type AsyncStatusSnapshot,
 } from "../pi-extension/subagents/status.ts";
 import {
   createSubagentActivityRecorder,
@@ -1054,6 +1059,145 @@ describe("status.ts", () => {
     assert.match(aggregate, /^Subagent status:/);
     assert.match(aggregate, /\+2 more running\./);
     assert.doesNotMatch(aggregate, /\/tmp|\.jsonl/);
+  });
+});
+
+describe("async status snapshot (rpc wire protocol)", () => {
+  const NOW = 1_000_000;
+
+  function inputFor(overrides: Partial<AsyncStatusSnapshotInput> = {}): AsyncStatusSnapshotInput {
+    let statusState = createStatusState({ source: "pi", startTimeMs: 0 });
+    statusState = observeStatus(statusState, {
+      snapshot: "present",
+      updatedAt: 5_000,
+      sequence: 1,
+      phase: "active",
+      active: true,
+      activeScope: "tool",
+      activeSince: 5_000,
+      activityLabel: "bash",
+    }, 5_000);
+    return {
+      id: "run-1",
+      name: "scout",
+      agent: "scout",
+      model: "openrouter/z-ai/glm-5.3",
+      startTime: 1_000,
+      statusState,
+      ...overrides,
+    };
+  }
+
+  function lineFor(snapshot: AsyncStatusSnapshot): string {
+    return ASYNC_STATUS_SNAPSHOT_PREFIX + JSON.stringify(snapshot);
+  }
+
+  it("emits the de-facto snapshot shape with a step child per run", () => {
+    const snapshot = buildAsyncStatusSnapshot({ agents: [inputFor()], now: NOW });
+
+    assert.equal(snapshot.kind, "pi-subagents.async-status-snapshot");
+    assert.equal(snapshot.version, 1);
+    assert.equal(snapshot.generatedAt, NOW);
+    assert.deepEqual(snapshot.omitted, { runs: 0, children: 0, byteLimitExceeded: false });
+    assert.equal(snapshot.runs.length, 1);
+
+    const run = snapshot.runs[0];
+    assert.equal(run.id, "run-1");
+    assert.equal(run.kind, "subagent");
+    assert.equal(run.label, "scout");
+    assert.equal(run.startedAt, 1_000);
+    assert.ok(run.children, "run must carry children");
+
+    const child = run.children![0];
+    assert.equal(child.kind, "step");
+    assert.equal(child.id, "run-1");
+    assert.equal(child.agent, "scout");
+    assert.equal(child.model, "openrouter/z-ai/glm-5.3");
+    assert.equal(child.state, "running");
+  });
+
+  it("maps status kinds to the snapshot state vocabulary", () => {
+    const starting = inputFor();
+    starting.statusState = createStatusState({ source: "pi", startTimeMs: NOW - 1_000 });
+    assert.equal(buildAsyncStatusSnapshot({ agents: [starting], now: NOW }).runs[0].state, "queued");
+
+    const waiting = inputFor({ id: "run-2" });
+    waiting.statusState = observeStatus(waiting.statusState, {
+      snapshot: "present",
+      updatedAt: 10_000,
+      sequence: 2,
+      phase: "waiting",
+      waitingSince: 10_000,
+    }, 10_000);
+    assert.equal(buildAsyncStatusSnapshot({ agents: [waiting], now: NOW }).runs[0].state, "paused");
+
+    // A done pane observation completes the run even before the watcher exits.
+    const done = inputFor({ id: "run-3" });
+    done.statusState = observeStatus(done.statusState, {
+      snapshot: "present",
+      updatedAt: 12_000,
+      sequence: 3,
+      phase: "done",
+    }, 12_000);
+    assert.equal(buildAsyncStatusSnapshot({ agents: [done], now: NOW }).runs[0].state, "complete");
+
+    const claude = inputFor({ id: "run-4", statusState: createStatusState({ source: "claude", startTimeMs: 0 }) });
+    assert.equal(buildAsyncStatusSnapshot({ agents: [claude], now: NOW }).runs[0].state, "running");
+  });
+
+  it("appends the terminal override so hosts see the final transition", () => {
+    const snapshot = buildAsyncStatusSnapshot({
+      agents: [inputFor({ id: "other" })],
+      now: NOW,
+      terminal: { input: inputFor(), state: "failed", endedAt: NOW },
+    });
+
+    assert.equal(snapshot.runs.length, 2);
+    const terminal = snapshot.runs[1];
+    assert.equal(terminal.id, "run-1");
+    assert.equal(terminal.state, "failed");
+    assert.equal(terminal.endedAt, NOW);
+    assert.equal(terminal.children![0].state, "failed");
+  });
+
+  it("keeps updatedAt stable across ticks when nothing changed", () => {
+    const cache = new Map<string, AsyncSnapshotCacheEntry>();
+    const agent = inputFor();
+
+    const first = buildAsyncStatusSnapshot({ agents: [agent], now: 2_000, cache });
+    const second = buildAsyncStatusSnapshot({ agents: [agent], now: 3_000, cache });
+
+    assert.equal(first.runs[0].updatedAt, 2_000);
+    assert.equal(second.runs[0].updatedAt, 2_000);
+    assert.notEqual(second.generatedAt, first.generatedAt);
+
+    // A state change bumps the timestamp.
+    agent.statusState = observeStatus(agent.statusState, {
+      snapshot: "present",
+      updatedAt: 10_000,
+      sequence: 4,
+      phase: "waiting",
+      waitingSince: 10_000,
+    }, 10_000);
+    const third = buildAsyncStatusSnapshot({ agents: [agent], now: 11_000, cache });
+    assert.equal(third.runs[0].updatedAt, 11_000);
+  });
+
+  it("truncates over-cap run lists and reports the omission", () => {
+    const agents = Array.from({ length: 25 }, (_, i) => inputFor({ id: `run-${i}` }));
+    const snapshot = buildAsyncStatusSnapshot({ agents, now: NOW });
+
+    assert.equal(snapshot.runs.length, 20);
+    assert.equal(snapshot.omitted.runs, 5);
+    assert.ok(JSON.stringify(snapshot).length <= snapshot.caps.maxSerializedBytes || snapshot.omitted.byteLimitExceeded);
+  });
+
+  it("serializes to a single parseable widget line with the protocol prefix", () => {
+    const line = lineFor(buildAsyncStatusSnapshot({ agents: [inputFor()], now: NOW }));
+    assert.ok(line.startsWith("PI_SUBAGENT_ASYNC_JSON:"));
+    const parsed = JSON.parse(line.slice("PI_SUBAGENT_ASYNC_JSON:".length));
+    assert.equal(parsed.kind, "pi-subagents.async-status-snapshot");
+    assert.equal(parsed.runs[0].children[0].kind, "step");
   });
 });
 

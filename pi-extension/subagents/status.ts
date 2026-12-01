@@ -492,3 +492,226 @@ export function formatStatusAggregate(lines: string[], lineLimit: number): strin
   if (overflow > 0) bulletLines.push(`• +${overflow} more running.`);
   return `Subagent status:\n${bulletLines.join("\n")}`;
 }
+
+// ── Async status snapshot (rpc-host wire protocol) ────────────────────────────
+//
+// In RPC mode (pi driven by an rpc client such as T3 Code) the extension
+// publishes the same state the status widget renders as a machine-readable
+// snapshot line — `PI_SUBAGENT_ASYNC_JSON:{...}` inside a `subagent-async`
+// widget. This is the de-facto pi subagent wire protocol (kind
+// "pi-subagents.async-status-snapshot", version 1): rpc clients parse it to
+// show native subagent cards. Field names and the state vocabulary are part
+// of the contract — renderers drop the whole snapshot when kind/version is
+// unrecognized, so do not rename or re-type anything here.
+
+export const ASYNC_STATUS_SNAPSHOT_PREFIX = "PI_SUBAGENT_ASYNC_JSON:";
+export const ASYNC_STATUS_SNAPSHOT_KIND = "pi-subagents.async-status-snapshot";
+export const ASYNC_STATUS_SNAPSHOT_VERSION = 1;
+
+export type AsyncStatusSnapshotState =
+  | "queued"
+  | "running"
+  | "complete"
+  | "failed"
+  | "partial"
+  | "paused"
+  | "stopped"
+  | "rejected";
+
+export interface AsyncStatusSnapshotCaps {
+  maxRuns: number;
+  maxChildrenPerNode: number;
+  maxDepth: number;
+  maxStringLength: number;
+  maxSerializedBytes: number;
+}
+
+export interface AsyncStatusSnapshotOmitted {
+  runs: number;
+  children: number;
+  byteLimitExceeded: boolean;
+}
+
+export interface AsyncStatusSnapshotNode {
+  id: string;
+  kind: "subagent" | "workflow" | "step" | "host-step";
+  label: string;
+  state: AsyncStatusSnapshotState;
+  startedAt?: number;
+  updatedAt?: number;
+  endedAt?: number;
+  activity?: { state?: string; lastActivityAt?: number };
+  progressText?: string;
+  progressUpdatedAt?: number;
+  /** Step nodes only: the agent the child runs as, and the model it reports. */
+  agent?: string;
+  model?: string;
+  children?: AsyncStatusSnapshotNode[];
+}
+
+export interface AsyncStatusSnapshot {
+  kind: typeof ASYNC_STATUS_SNAPSHOT_KIND;
+  version: typeof ASYNC_STATUS_SNAPSHOT_VERSION;
+  generatedAt: number;
+  caps: AsyncStatusSnapshotCaps;
+  omitted: AsyncStatusSnapshotOmitted;
+  runs: AsyncStatusSnapshotNode[];
+}
+
+/** What the snapshot builder needs from a running entry. */
+export interface AsyncStatusSnapshotInput {
+  id: string;
+  name: string;
+  agent?: string;
+  model?: string | null;
+  startTime: number;
+  statusState: SubagentStatusState;
+}
+
+/** A run that just left the live map but must appear one last time with its terminal state. */
+export interface AsyncSnapshotTerminalOverride {
+  input: AsyncStatusSnapshotInput;
+  state: AsyncStatusSnapshotState;
+  endedAt: number;
+}
+
+/** Per-run cache entry keeping `updatedAt` stable across refresh ticks. */
+export interface AsyncSnapshotCacheEntry {
+  signature: string;
+  updatedAt: number;
+}
+
+const ASYNC_SNAPSHOT_MAX_RUNS = 20;
+const ASYNC_SNAPSHOT_MAX_STRING = 160;
+const ASYNC_SNAPSHOT_MAX_BYTES = 32 * 1024;
+
+function asyncString(value: string | null | undefined, max = ASYNC_SNAPSHOT_MAX_STRING): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > max ? `${trimmed.slice(0, max - 1)}…` : trimmed;
+}
+
+function asyncStateForKind(kind: SubagentStatusKind): AsyncStatusSnapshotState {
+  switch (kind) {
+    case "starting":
+      return "queued";
+    case "active":
+    case "running":
+    case "stalled":
+      // "stalled" is a local freshness heuristic; rpc hosts have no such
+      // concept and the child may recover, so keep reporting it as running.
+      return "running";
+    case "waiting":
+      // ask_question etc. — parked, waiting for its orchestrator.
+      return "paused";
+  }
+}
+
+function asyncNodeFor(
+  input: AsyncStatusSnapshotInput,
+  state: AsyncStatusSnapshotState,
+  now: number,
+  cache: Map<string, AsyncSnapshotCacheEntry> | undefined,
+  endedAt: number | undefined,
+): AsyncStatusSnapshotNode {
+  const label = asyncString(input.name) ?? "subagent";
+  const agentName = asyncString(input.agent) ?? label;
+  const model = asyncString(input.model ?? undefined);
+  const progressText = asyncString(input.statusState.activityLabel ?? input.statusState.latestEvent);
+
+  let updatedAt = endedAt ?? now;
+  if (cache) {
+    const signature = `${state}|${model ?? ""}|${agentName}|${label}`;
+    const previous = cache.get(input.id);
+    if (endedAt === undefined && previous && previous.signature === signature) {
+      updatedAt = previous.updatedAt;
+    } else {
+      cache.set(input.id, { signature, updatedAt });
+    }
+  }
+
+  const timing = {
+    startedAt: input.startTime,
+    updatedAt,
+    ...(endedAt !== undefined ? { endedAt } : {}),
+  };
+  const progress = progressText ? { progressText, progressUpdatedAt: updatedAt } : {};
+
+  return {
+    id: input.id,
+    kind: "subagent",
+    label,
+    state,
+    ...timing,
+    activity: {
+      state: input.statusState.phase ?? undefined,
+      ...(input.statusState.lastActivityAtMs != null ? { lastActivityAt: input.statusState.lastActivityAtMs } : {}),
+    },
+    ...(model ? { model } : {}),
+    ...progress,
+    children: [
+      {
+        id: input.id,
+        kind: "step",
+        label,
+        state,
+        ...timing,
+        agent: agentName,
+        ...(model ? { model } : {}),
+        ...progress,
+      },
+    ],
+  };
+}
+
+export function buildAsyncStatusSnapshot(options: {
+  agents: readonly AsyncStatusSnapshotInput[];
+  now?: number;
+  terminal?: AsyncSnapshotTerminalOverride;
+  cache?: Map<string, AsyncSnapshotCacheEntry>;
+}): AsyncStatusSnapshot {
+  const now = options.now ?? Date.now();
+  const runs: AsyncStatusSnapshotNode[] = [];
+
+  const inputs = options.agents.slice(0, ASYNC_SNAPSHOT_MAX_RUNS);
+  for (const agent of inputs) {
+    const snapshot = classifyStatus(agent.statusState, now);
+    // The pane observation already reported the child session as done —
+    // report completion now instead of waiting for the process watcher.
+    const state: AsyncStatusSnapshotState =
+      agent.statusState.phase === "done" ? "complete" : asyncStateForKind(snapshot.kind);
+    runs.push(asyncNodeFor(agent, state, now, options.cache, undefined));
+  }
+
+  if (options.terminal) {
+    runs.push(asyncNodeFor(options.terminal.input, options.terminal.state, now, options.cache, options.terminal.endedAt));
+  }
+
+  let byteLimitExceeded = false;
+  let serialized = JSON.stringify({ runs });
+  while (serialized.length > ASYNC_SNAPSHOT_MAX_BYTES && runs.length > 0) {
+    runs.pop();
+    byteLimitExceeded = true;
+    serialized = JSON.stringify({ runs });
+  }
+
+  return {
+    kind: ASYNC_STATUS_SNAPSHOT_KIND,
+    version: ASYNC_STATUS_SNAPSHOT_VERSION,
+    generatedAt: now,
+    caps: {
+      maxRuns: ASYNC_SNAPSHOT_MAX_RUNS,
+      maxChildrenPerNode: 8,
+      maxDepth: 3,
+      maxStringLength: ASYNC_SNAPSHOT_MAX_STRING,
+      maxSerializedBytes: ASYNC_SNAPSHOT_MAX_BYTES,
+    },
+    omitted: {
+      runs: Math.max(0, options.agents.length - runs.length),
+      children: 0,
+      byteLimitExceeded,
+    },
+    runs,
+  };
+}
