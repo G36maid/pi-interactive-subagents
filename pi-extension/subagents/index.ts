@@ -1,7 +1,7 @@
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
-import { keyHint } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { keyHint } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "@sinclair/typebox";
-import { Box, Text, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
+import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -820,9 +820,9 @@ let asyncSnapshotCache = new Map<string, AsyncSnapshotCacheEntry>();
 let lastAsyncSnapshotContent: string | null = null;
 
 function rpcAsyncSnapshotEnabled(): boolean {
-  // ctx.mode is "rpc" on rpc hosts; older pi builds lack the field, in which
-  // case there is no rpc host listening and the snapshot is pointless.
-  return !!latestCtx?.hasUI && (latestCtx as any).mode === "rpc";
+  // pi >= 1.7 types ctx.mode as ExtensionMode ("tui" | "rpc" | "json" | "print").
+  // Older pi builds lack the field; comparing against undefined is false either way.
+  return !!latestCtx?.hasUI && latestCtx.mode === "rpc";
 }
 
 function emitAsyncStatusSnapshot(
