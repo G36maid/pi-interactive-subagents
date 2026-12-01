@@ -1,5 +1,4 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { keyHint } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "@sinclair/typebox";
 import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { dirname, join, resolve } from "node:path";
@@ -2645,7 +2644,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               contentLines.push(theme.fg("muted", `… ${totalLines - 5} more lines`));
             }
           }
-          contentLines.push(theme.fg("muted", keyHint("app.tools.expand", "to expand")));
+          contentLines.push(theme.fg("muted", options.keyHint?.("app.tools.expand", "to expand") ?? "ctrl+o to expand"));
         }
 
         // Render via Box for background + padding, with blank line above for separation
@@ -2675,7 +2674,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           contentLines.push(theme.fg("muted", `+${overflow} more running.`));
         }
         if (!options.expanded) {
-          contentLines.push(theme.fg("muted", keyHint("app.tools.expand", "to expand")));
+          contentLines.push(theme.fg("muted", options.keyHint?.("app.tools.expand", "to expand") ?? "ctrl+o to expand"));
         }
 
         const box = new Box(1, 1, (text: string) => theme.bg("customMessageBg", text));
@@ -2711,7 +2710,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         } else {
           const preview = (details.question ?? "").split("\n")[0].slice(0, width - 10);
           contentLines.push(theme.fg("dim", preview));
-          contentLines.push(theme.fg("muted", keyHint("app.tools.expand", "to expand")));
+          contentLines.push(theme.fg("muted", options.keyHint?.("app.tools.expand", "to expand") ?? "ctrl+o to expand"));
         }
 
         const box = new Box(1, 1, bgFn);
