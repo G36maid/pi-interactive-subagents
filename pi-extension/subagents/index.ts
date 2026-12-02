@@ -2043,6 +2043,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             // field from the subagent tool result; keep it in sync with the
             // snapshot run ids.
             asyncId: running.id,
+            // T3's pi adapter requires details.results to be an array before
+            // it will read details.asyncId (empty array = no sync results,
+            // run tracked as async). Omitting it makes the adapter early-
+            // return and async subagent cards never render.
+            results: [],
+            mode: "single",
             name: params.name,
             task: params.task,
             agent: params.agent,
