@@ -205,7 +205,11 @@ Invalid config fails fast at startup: unknown keys and bad values are rejected w
 
 When pi runs in RPC mode (e.g. driven by [T3 Code](https://github.com/pingdotgg/t3code)), the extension additionally publishes the widget state as a machine-readable snapshot — a `PI_SUBAGENT_ASYNC_JSON:` line in the `subagent-async` widget — using the de-facto pi subagent wire protocol (`pi-subagents.async-status-snapshot` v1). RPC clients parse it to render native subagent cards with agent name, model, state, and elapsed time. Nothing changes in TUI mode: the JSON snapshot is only emitted over the rpc extension-UI channel.
 
-State mapping: `starting → queued`, `active/running → running`, `waiting → paused`, pane-observed `done → complete`; exits map to `complete`/`failed`, cancellation to `stopped`. The `subagent` tool result also carries `details.asyncId` (the run id used as the snapshot key), which is what rpc hosts key their tracking on. Note this projection is read-only on the host side — spawning, steering, and results still flow through this extension's own tools; it does not create host-side child threads.
+State mapping: `starting → queued`, `active/running → running`, `waiting → paused`, pane-observed `done → complete`; exits map to `complete`/`failed`, cancellation to `stopped`. Note this projection is read-only on the host side — spawning, steering, and results still flow through this extension's own tools; it does not create host-side child threads.
+
+The `subagent` tool result details carry the fields hosts track on: `asyncId` (the run id used as the snapshot key), `results: []` (empty — an async launch has no synchronous child results), and `mode: "single"`. Hosts require `details.results` to be an array before they read `asyncId`; omitting it makes them skip the run entirely (in T3 Code's pi adapter the early return happens before `asyncId` is ever consulted, so cards never render).
+
+**Verified with T3 Code** (desktop and mobile). Cards render live in the work log while the run is active (agent name, model, live timer, state dot); once the parent turn settles, terminal cards fold into the turn's collapsed work-log group ("Worked for Xs") — expand it to see them. Cards are display-only: host-side subagents have no child thread to open (the platform declares `exposesSubagentThreadIds: false`), so live progress lives in the multiplexer pane and conversation happens through `subagent_message`.
 
 ## Requirements
 
